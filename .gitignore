@@ -1,0 +1,29 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# ---- 运行时产物 ----
+config.json
+downloads/
+
+# ---- 构建产物 ----
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+android-app/debug.keystore
+.gradle-home/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+*.iml
+Thumbs.db
+.DS_Store
+
+# ---- 临时文件 ----
+*.log
+sse*.txt
+ui.xml
+payload.json

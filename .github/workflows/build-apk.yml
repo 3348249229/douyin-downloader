@@ -1,0 +1,59 @@
+name: Build Android APK
+
+# 用法：
+#   1. 把整个 douyin-downloader 文件夹推送到 GitHub 仓库（公开/私有均可）
+#   2. 仓库 Actions 页面 -> 左侧 "Build Android APK" -> Run workflow
+#   3. 构建完成后（约 15 分钟）在本次运行页面底部下载
+#      "douyin-downloader-apk" 产物里的 *.apk，传到手机安装
+# 每次触发都会自动用最新的 douyin_downloader.py 重新打包（Chaquopy 方案，
+# 与本地构建完全一致：App 内运行纯标准库 Python + WebView 界面）。
+
+on:
+  workflow_dispatch:          # 手动触发
+  push:
+    paths:
+      - 'android-app/**'
+      - 'douyin_downloader.py'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Sync latest main program into android project
+        run: cp douyin_downloader.py android-app/app/src/main/python/douyin_downloader.py
+
+      - name: Generate debug keystore
+        run: |
+          if [ ! -f android-app/debug.keystore ]; then
+            keytool -genkeypair -v -keystore android-app/debug.keystore \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Build debug APK
+        working-directory: android-app
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          gradle :app:assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: douyin-downloader-apk
+          path: android-app/app/build/outputs/apk/debug/*.apk
