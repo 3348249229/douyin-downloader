@@ -5,9 +5,14 @@
 """
 import json
 import os
+import shutil
 import sys
+import tempfile
+import threading
 import unittest
+import urllib.error
 import urllib.parse
+import urllib.request
 from unittest import mock
 
 # 项目根目录（tests/ 的上一级）
@@ -320,6 +325,378 @@ class TestPipeline(unittest.TestCase):
     def test_process_link_missing_url(self):
         with self.assertRaises(ValueError):
             dd.process_link("没有链接的文本", os.path.dirname(os.path.abspath(__file__)))
+
+
+class TestRobustness(unittest.TestCase):
+    def test_extract_urls_strips_trailing_punctuation(self):
+        text = ("看这里（https://v.douyin.com/abc/），还有 https://v.douyin.com/def/。"
+                "以及重复的 https://v.douyin.com/abc/")
+        self.assertEqual(
+            dd.extract_urls(text),
+            ["https://v.douyin.com/abc/", "https://v.douyin.com/def/"],
+        )
+        self.assertEqual(dd.extract_urls("https://example.com/x)."), ["https://example.com/x"])
+
+    def test_find_video_id_variants(self):
+        self.assertEqual(
+            dd.find_video_id("https://www.douyin.com/?modal_id=%s" % VIDEO_ID), VIDEO_ID)
+        self.assertEqual(
+            dd.find_video_id("https://www.iesdouyin.com/share/note/%s/" % VIDEO_ID), VIDEO_ID)
+        self.assertEqual(
+            dd.find_video_id("https://www.douyin.com/discover?vid=%s" % VIDEO_ID), VIDEO_ID)
+        self.assertEqual(
+            dd.find_video_id("https://x.com/a", '"aweme_id":"%s"' % VIDEO_ID), VIDEO_ID)
+        self.assertIsNone(dd.find_video_id("https://example.com/"))
+
+    def test_sanitize_control_chars_and_reserved_names(self):
+        self.assertEqual(dd.sanitize("a\x00b\x1fc"), "abc")
+        self.assertEqual(dd.sanitize("CON"), "_CON")
+        self.assertEqual(dd.sanitize("nul.txt"), "_nul.txt")
+        self.assertEqual(dd.sanitize("正常昵称"), "正常昵称")
+
+    def test_looks_like_antibot_no_false_positive(self):
+        # 正常分享页的 JS 资源地址里也会出现 captcha，不能误判为人机验证
+        normal = ('<script src="https://lf-rc2.yhgfb-cn-static.com/obj/rc-verifycenter/'
+                  'sec_sdk_build/4.0.10/captcha/index.js"></script><div>ok</div>')
+        self.assertFalse(dd.looks_like_antibot(normal))
+        self.assertTrue(dd.looks_like_antibot("<div id='captcha-verify-container'>请完成下列验证</div>"))
+        self.assertTrue(dd.looks_like_antibot("<title>验证码中间页</title>"))
+        self.assertFalse(dd.looks_like_antibot(""))
+
+    def test_page_filter_reason(self):
+        data = {"videoInfoRes": {"filter_list": [
+            {"aweme_id": VIDEO_ID, "filter_reason": "SYSTEM_ITEM_NOT_EXIST"}]}}
+        self.assertIn("不存在", dd.page_filter_reason(data))
+        self.assertIsNone(dd.page_filter_reason({"item_list": []}))
+        self.assertIn("custom_reason", dd.page_filter_reason(
+            {"filter_list": [{"filter_reason": "custom_reason"}]}))
+
+    def test_collect_note_images_keeps_multiple_urls(self):
+        data = {
+            "images": [
+                {"url_list": ["https://p3.douyinpic.com/1.webp?a=1",
+                              "https://p9.douyinpic.com/1.webp?a=2",
+                              "https://p3.douyinpic.com/1.webp?a=1"]},
+                {"url_list": ["https://p3.douyinpic.com/2.jpeg"],
+                 "video": {"play_addr": {"url_list": [
+                     "https://v.douyinvod.com/m.mp4", "https://v.douyinvod.com/m.mp4"]}}},
+            ],
+            # 后面的其它 images 数组不应再被追加
+            "extra": {"images": [{"url_list": ["https://p3.douyinpic.com/other.webp"]}]},
+        }
+        items = dd.collect_note_images(data)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(len(items[0]["url_list"]), 2)
+        self.assertEqual(items[1]["video"]["play_addr"]["url_list"],
+                         ["https://v.douyinvod.com/m.mp4"])
+
+    def test_sniff_image_ext(self):
+        self.assertEqual(dd.sniff_image_ext(b"\xff\xd8\xff\xe0" + b"0" * 12), ".jpg")
+        self.assertEqual(dd.sniff_image_ext(b"RIFF\x00\x00\x00\x00WEBPVP8 "), ".webp")
+        self.assertEqual(dd.sniff_image_ext(b"\x89PNG\r\n\x1a\n" + b"0" * 8), ".png")
+        self.assertEqual(dd.sniff_image_ext(b"\x00\x00\x00\x18ftypavif"), ".avif")
+        self.assertIsNone(dd.sniff_image_ext(b"\x00\x00\x00\x18ftypisom"))  # MP4 不是图片
+        self.assertIsNone(dd.sniff_image_ext(b"<html>"))
+
+
+class FakeStream:
+    """模拟 urllib 响应对象。"""
+
+    def __init__(self, body, content_type="application/octet-stream", length=None):
+        self._body = body
+        self._pos = 0
+        self.headers = {"Content-Type": content_type}
+        if length is not None:
+            self.headers["Content-Length"] = str(length)
+        self.closed = False
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            data = self._body[self._pos:]
+            self._pos = len(self._body)
+            return data
+        data = self._body[self._pos:self._pos + n]
+        self._pos += len(data)
+        return data
+
+    def close(self):
+        self.closed = True
+
+
+class FakeOpener:
+    def __init__(self, resp):
+        self.resp = resp
+
+    def open(self, req, timeout=60):
+        return self.resp
+
+
+class TestDownloads(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="dd_dl_test_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_download_image_fixes_extension_and_is_atomic(self):
+        webp = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"d" * 40
+        resp = FakeStream(webp)
+        dest = os.path.join(self.tmp, "01.jpg")
+        real = dd.download_image(FakeOpener(resp), "https://x/1.jpg", dest)
+        self.assertTrue(real.endswith("01.webp"))
+        self.assertTrue(os.path.exists(real))
+        self.assertFalse(os.path.exists(dest))
+        self.assertFalse(os.path.exists(dest + ".part"))
+        with open(real, "rb") as f:
+            self.assertEqual(f.read(), webp)
+        self.assertTrue(resp.closed)
+
+    def test_download_image_rejects_html(self):
+        dest = os.path.join(self.tmp, "01.jpg")
+        resp = FakeStream(b"<html>blocked</html>", content_type="text/html")
+        with self.assertRaises(RuntimeError):
+            dd.download_image(FakeOpener(resp), "https://x/1.jpg", dest)
+        self.assertEqual(os.listdir(self.tmp), [])
+        self.assertTrue(resp.closed)
+
+    def test_download_video_ok_progress_and_atomic(self):
+        body = b"\x00\x00\x00\x18ftypisom" + b"v" * 100
+        resp = FakeStream(body, content_type="video/mp4", length=len(body))
+        dest = os.path.join(self.tmp, "v.mp4")
+        calls = []
+        dd.download_video(FakeOpener(resp), "https://x/v.mp4", dest,
+                          progress=lambda d, t: calls.append((d, t)))
+        self.assertTrue(os.path.exists(dest))
+        self.assertFalse(os.path.exists(dest + ".part"))
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), body)
+        self.assertEqual(calls[-1], (len(body), len(body)))
+        self.assertTrue(resp.closed)
+
+    def test_download_video_truncated_cleans_up(self):
+        body = b"\x00\x00\x00\x18ftypisom" + b"v" * 10
+        resp = FakeStream(body, content_type="video/mp4", length=len(body) + 500)
+        dest = os.path.join(self.tmp, "v.mp4")
+        with self.assertRaises(RuntimeError):
+            dd.download_video(FakeOpener(resp), "https://x/v.mp4", dest)
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_download_video_rejects_html_and_json(self):
+        dest = os.path.join(self.tmp, "v.mp4")
+        with self.assertRaises(RuntimeError):
+            dd.download_video(FakeOpener(FakeStream(b"<html>verify</html>", "text/html")),
+                              "https://x/v.mp4", dest)
+        with self.assertRaises(RuntimeError):
+            dd.download_video(FakeOpener(FakeStream(b'{"error":1}', "video/mp4")),
+                              "https://x/v.mp4", dest)
+        self.assertEqual(os.listdir(self.tmp), [])
+
+
+class TestPipelineExtra(unittest.TestCase):
+    def _fake_download(self, opener, url, dest_path, referer=None, progress=None):
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        with open(dest_path, "wb") as f:
+            f.write(b"\x00\x00\x00\x18ftypisom")
+        return dest_path
+
+    def test_resolve_failure_falls_back_to_url_id(self):
+        rich_page = render_data_page(
+            {"app": {"videoInfoRes": {"item_list": [API_RESPONSE["aweme_detail"]]}}})
+        out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_test_out2")
+        url = "https://www.douyin.com/video/%s" % VIDEO_ID
+        with mock.patch.object(dd, "http_get",
+                               side_effect=[OSError("net down"), FakeResp(rich_page)]), \
+                mock.patch.object(dd, "download_video", side_effect=self._fake_download):
+            result = dd.parse_one(url, out_dir, log=lambda m: None)
+        self.assertEqual(result["video_id"], VIDEO_ID)
+        self.assertTrue(os.path.exists(result["path"]))
+        os.remove(result["path"])
+        os.rmdir(out_dir)
+
+    def test_page_filter_reason_raises_without_api_call(self):
+        filtered = {"loaderData": {"video_(id)/page": {"videoInfoRes": {
+            "status_code": 0, "item_list": [],
+            "filter_list": [{"aweme_id": VIDEO_ID, "filter_reason": "SYSTEM_ITEM_NOT_EXIST"}],
+        }}}}
+        page = "<script>window._ROUTER_DATA = %s;</script>" % json.dumps(filtered)
+        responses = [
+            FakeResp("<html></html>", final="https://www.douyin.com/video/%s" % VIDEO_ID),
+            FakeResp(page),
+        ]
+        out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_test_out3")
+        with mock.patch.object(dd, "http_get", side_effect=responses) as m:
+            with self.assertRaises(RuntimeError) as ctx:
+                dd.parse_one("https://v.douyin.com/abc/", out_dir, log=lambda m: None)
+        self.assertIn("不存在", str(ctx.exception))
+        self.assertEqual(m.call_count, 2)  # 未再浪费请求调用详情 API
+
+
+class TestConfigExtra(unittest.TestCase):
+    def test_remember_and_load_saved_dir(self):
+        tmp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_test_cfg2.json")
+        old = dd.CONFIG_FILE
+        dd.CONFIG_FILE = tmp
+        try:
+            dd.save_config({"other": 1, "save_dir": "old"})
+            dd.remember_save_dir("D:\\not_exists_dir_dd")
+            self.assertEqual(dd.load_config(), {"other": 1, "save_dir": "D:\\not_exists_dir_dd"})
+            self.assertEqual(dd.load_saved_dir(), "")  # 目录不存在时返回空串
+            here = os.path.dirname(os.path.abspath(__file__))
+            dd.remember_save_dir(here)
+            self.assertEqual(dd.load_saved_dir(), here)
+        finally:
+            dd.CONFIG_FILE = old
+            for p in (tmp, tmp + ".tmp"):
+                if os.path.exists(p):
+                    os.remove(p)
+
+
+class TestWebServer(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from http.server import ThreadingHTTPServer
+        cls.tmp = tempfile.mkdtemp(prefix="ddweb_test_")
+        cls.old_root = dd.WEB_ROOT
+        cls.old_default = dd.WEB_DEFAULT_OUT
+        dd.WEB_ROOT = cls.tmp
+        dd.WEB_DEFAULT_OUT = cls.tmp
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), dd.WebHandler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        dd.WEB_ROOT = cls.old_root
+        dd.WEB_DEFAULT_OUT = cls.old_default
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        with dd.WEB_TASK_LOCK:
+            dd.WEB_TASKS.clear()
+        with dd.SERVED_FILES_LOCK:
+            dd.SERVED_FILES.clear()
+
+    def _req(self, path, data=None, headers=None, method=None):
+        url = "http://127.0.0.1:%d%s" % (self.port, path)
+        req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+        try:
+            return urllib.request.urlopen(req, timeout=10)
+        except urllib.error.HTTPError as exc:
+            return exc
+
+    def _post_download(self, payload):
+        return self._req("/api/download", data=json.dumps(payload).encode("utf-8"),
+                         headers={"Content-Type": "application/json"})
+
+    def test_index_and_status_and_favicon(self):
+        r = self._req("/")
+        self.assertEqual(r.status, 200)
+        body = r.read().decode("utf-8")
+        self.assertIn("抖音无水印下载器", body)
+        self.assertIn("/api/download", body)
+        r = self._req("/api/status")
+        status = json.loads(r.read())
+        self.assertTrue(status["ok"])
+        self.assertEqual(status["version"], dd.APP_VERSION)
+        self.assertEqual(status["downloads"], self.tmp)
+        r = self._req("/favicon.ico")
+        self.assertEqual(r.status, 200)
+        self.assertIn("svg", r.headers.get("Content-Type"))
+        r = self._req("/no/such/path")
+        self.assertEqual(r.status, 404)
+
+    def test_download_validation(self):
+        r = self._post_download({"text": ""})
+        self.assertEqual(r.status, 400)
+        r = self._post_download({"text": "没有链接"})
+        self.assertEqual(r.status, 400)
+        with mock.patch.object(dd, "process_link", return_value=[]):
+            r = self._post_download({"text": "https://v.douyin.com/abc/", "save_dir": ""})
+            self.assertEqual(r.status, 200)
+            self.assertEqual(json.loads(r.read())["save_dir"], self.tmp)
+        r = self._req("/api/progress?task_id=missing")
+        self.assertEqual(r.status, 404)
+
+    def test_sse_replay_and_file_whitelist(self):
+        fpath = os.path.join(self.tmp, "测试视频_1.mp4")
+        payload = b"\x00\x00\x00\x18ftypisom" + b"x" * 100
+        with open(fpath, "wb") as f:
+            f.write(payload)
+        secret = os.path.join(self.tmp, "secret.txt")
+        with open(secret, "w", encoding="utf-8") as f:
+            f.write("top secret")
+
+        def fake(text, out_dir, log=print):
+            log("step 1")
+            log("已保存：%s" % fpath)
+            return [{"video_id": "1", "path": fpath, "url": "u", "nickname": "N"}]
+
+        with mock.patch.object(dd, "process_link", side_effect=fake):
+            r = self._post_download({"text": "https://v.douyin.com/abc/"})
+            tid = json.loads(r.read())["task_id"]
+            raw = self._req("/api/progress?task_id=" + tid).read().decode("utf-8")
+
+        self.assertIn("event: log", raw)
+        self.assertIn("event: done", raw)
+        self.assertIn("step 1", raw)
+        # 重连后能完整回放日志与结果
+        raw2 = self._req("/api/progress?task_id=" + tid).read().decode("utf-8")
+        self.assertEqual(raw, raw2)
+
+        url = "/files/" + urllib.parse.quote(fpath)
+        r = self._req(url)
+        self.assertEqual(r.status, 200)
+        self.assertEqual(r.read(), payload)
+        self.assertIn("attachment", r.headers.get("Content-Disposition"))
+        self.assertEqual(r.headers.get("Accept-Ranges"), "bytes")
+
+        r = self._req(url + "?inline=1", headers={"Range": "bytes=4-11"})
+        self.assertEqual(r.status, 206)
+        self.assertEqual(r.read(), b"ftypisom")
+        self.assertEqual(r.headers.get("Content-Range"), "bytes 4-11/%d" % len(payload))
+        self.assertIn("inline", r.headers.get("Content-Disposition"))
+
+        r = self._req(url + "?inline=1", headers={"Range": "bytes=-10"})
+        self.assertEqual(r.status, 206)
+        self.assertEqual(r.read(), payload[-10:])
+
+        r = self._req(url, method="HEAD")
+        self.assertEqual(r.status, 200)
+        self.assertEqual(int(r.headers.get("Content-Length")), len(payload))
+        self.assertEqual(r.read(), b"")
+
+        # 未登记的文件一律禁止访问（防任意文件读取）
+        r = self._req("/files/" + urllib.parse.quote(secret))
+        self.assertEqual(r.status, 403)
+        r = self._req("/files/" + urllib.parse.quote(self.tmp))
+        self.assertEqual(r.status, 403)
+
+    def test_worker_fatal_error_reported(self):
+        with mock.patch.object(dd, "process_link", side_effect=RuntimeError("boom")):
+            r = self._post_download({"text": "https://v.douyin.com/abc/"})
+            tid = json.loads(r.read())["task_id"]
+            raw = self._req("/api/progress?task_id=" + tid).read().decode("utf-8")
+        self.assertIn("event: done", raw)
+        done_line = [ln for ln in raw.splitlines() if ln.startswith("data: ")][-1]
+        done = json.loads(done_line[len("data: "):])
+        self.assertEqual(done["error"], "boom")
+        self.assertEqual(done["ok"], 0)
+        self.assertEqual(done["failed"], 0)
+
+    def test_task_eviction_keeps_running_tasks(self):
+        running = []
+        for _ in range(dd.MAX_WEB_TASKS + 5):
+            _, task = dd._web_new_task()
+            if len(running) < 2:
+                running.append(task)  # 保持运行状态（未 done）
+            else:
+                task.finish({"results": [], "ok": 0, "failed": 0, "error": ""})
+        with dd.WEB_TASK_LOCK:
+            self.assertLessEqual(len(dd.WEB_TASKS), dd.MAX_WEB_TASKS)
+            self.assertTrue(any(t is running[0] for t in dd.WEB_TASKS.values()))
 
 
 if __name__ == "__main__":

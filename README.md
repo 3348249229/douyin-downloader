@@ -13,8 +13,11 @@ Android APK、Termux。纯 Python 标准库实现，**零第三方依赖**。
 - **图文（多图）**：无水印图片全部保存，按序号存入 `昵称_ID/` 文件夹
 - **动态图文（live photo）**：每张图附带的动态视频一并保存（`NN.mp4` 与图片同序号）
 - **批量**：一次粘贴多个链接逐个下载
-- 下载前校验文件头（MP4 `ftyp` / 图片魔数），避免保存到验证页/错误页
+- 下载前校验文件头（MP4 `ftyp` / 图片魔数），临时文件写完后原子替换，避免半截文件
+- 优先解析移动分享页数据（`_ROUTER_DATA`），详情 API 作回退，更快更稳
 - 保存目录自动记忆（`config.json`）；抖音限流自动退避重试并给出明确提示
+- **现代化界面**：桌面 GUI 与 Web 版均已重设计——深色/浅色主题、实时日志、
+  结果卡片、视频/图片在线预览、一键下载到本机；Web 版断线自动重连并回放日志
 
 ## 快速开始
 
@@ -23,7 +26,7 @@ Android APK、Termux。纯 Python 标准库实现，**零第三方依赖**。
 | Windows | 桌面 GUI | 双击 `DouyinDownloader.pyw` 或 `run.bat` |
 | Windows / 手机 | Web 版 | 双击 `DouyinDownloaderWeb.pyw`，手机浏览器访问 `http://电脑IP:8000/` |
 | Windows / Linux | 命令行 | `python douyin_downloader.py "分享链接" [--out 目录]` |
-| Android | APK | 安装 `DouyinDownloader-v1.0.apk` |
+| Android | APK | 安装 `DouyinDownloader-v1.1.apk` |
 | Android | Termux | `bash start_termux.sh` |
 
 详细用法见 **[docs/使用说明.md](docs/使用说明.md)**。
@@ -36,10 +39,10 @@ douyin-downloader/
 ├── DouyinDownloader.pyw        # Windows 桌面 GUI 启动器
 ├── DouyinDownloaderWeb.pyw     # Windows Web 版启动器
 ├── run.bat                     # 桌面版启动器（无窗口，Python 缺失时提示）
-├── DouyinDownloader-v1.0.apk   # 已构建的 Android APK
+├── DouyinDownloader-v1.1.apk   # 已构建的 Android APK
 ├── start_termux.sh             # Android Termux 启动脚本
 ├── android-app/                # Android APK 工程（Chaquopy + WebView）
-├── tests/test_parser.py        # 15 项单元测试（Mock，不联网）
+├── tests/test_parser.py        # 35 项单元/集成测试（Mock，不联网）
 ├── docs/                       # 项目文档（使用说明 / 构建指南 / 工作原理）
 └── .github/workflows/build-apk.yml  # 云端自动构建 APK
 ```

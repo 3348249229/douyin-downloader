@@ -11,8 +11,8 @@ android {
         applicationId = "com.douyin.downloader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
         // Chaquopy 要求显式声明 ABI（arm64-v8a 覆盖绝大多数手机）
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

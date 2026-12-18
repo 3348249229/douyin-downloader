@@ -12,7 +12,11 @@ import douyin_downloader  # noqa: E402
 
 if __name__ == "__main__":
     try:
-        douyin_downloader.serve_web(open_browser=True, log=lambda m: None)
+        douyin_downloader.serve_web(
+            open_browser=True,
+            log=lambda m: None,
+            default_out=douyin_downloader.load_saved_dir() or douyin_downloader.DEFAULT_OUT,
+        )
     except Exception as exc:  # noqa: BLE001
         import tkinter as tk
         from tkinter import messagebox

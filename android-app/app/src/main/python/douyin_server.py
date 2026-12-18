@@ -37,4 +37,8 @@ def start(save_dir):
         if "port" in holder or "error" in holder:
             break
         time.sleep(0.05)
-    return holder.get("port", 8000)
+    if "error" in holder:
+        raise RuntimeError("内置服务启动失败：%s" % holder["error"])
+    if "port" not in holder:
+        raise RuntimeError("内置服务启动超时")
+    return holder["port"]
