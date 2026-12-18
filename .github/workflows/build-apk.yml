@@ -3,7 +3,7 @@ name: Build Android APK
 # 用法：
 #   1. 把整个 douyin-downloader 文件夹推送到 GitHub 仓库（公开/私有均可）
 #   2. 仓库 Actions 页面 -> 左侧 "Build Android APK" -> Run workflow
-#   3. 构建完成后（约 15 分钟）在本次运行页面底部下载
+#   3. 构建完成后（约 10~15 分钟）在本次运行页面底部下载
 #      "douyin-downloader-apk" 产物里的 *.apk，传到手机安装
 # 每次触发都会自动用最新的 douyin_downloader.py 重新打包（Chaquopy 方案，
 # 与本地构建完全一致：App 内运行纯标准库 Python + WebView 界面）。
@@ -14,6 +14,7 @@ on:
     paths:
       - 'android-app/**'
       - 'douyin_downloader.py'
+      - '.github/workflows/build-apk.yml'
 
 jobs:
   build:
@@ -28,11 +29,30 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      # GitHub 托管 runner 已预装 Android SDK；不再使用 android-actions/setup-android@v3
+      # （其内部执行 `sdkmanager tools`，该旧包已从官方仓库移除会导致构建失败）。
+      - name: Ensure Android SDK packages
+        run: |
+          set -e
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "Using Android SDK: $SDK"
+          SDKMGR="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMGR" ]; then
+            SDKMGR="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1 || true)"
+          fi
+          echo "sdkmanager: $SDKMGR"
+          if [ -n "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+            "$SDKMGR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          fi
+          ls "$SDK/platforms" "$SDK/build-tools" || true
 
       - name: Sync latest main program into android project
         run: cp douyin_downloader.py android-app/app/src/main/python/douyin_downloader.py
